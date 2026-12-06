@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""
+claude-profiles - run several Claude Desktop accounts side by side on Linux.
+
+Each profile is a separate Electron --user-data-dir, so each one has its own
+login, settings and window. This one file is both the command-line tool and
+the GTK profile picker window.
+
+    claude-profiles                 open the picker window
+    claude-profiles launch NAME     start Claude Desktop with that profile
+    claude-profiles list            show profiles and which are running
+    claude-profiles add NAME [DIR]  register a profile (and its menu entry)
+    claude-profiles rename OLD NEW  rename a profile (data folder untouched)
+    claude-profiles remove NAME     unregister a profile (data folder kept)
+    claude-profiles code NAME ...   run the Claude Code CLI as that profile
+    claude-profiles setup           import existing shortcuts, write menu entries
+    claude-profiles doctor          show what was detected
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+# ------------------------------------------------------------------ paths ---
+
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+
+CONF_DIR = os.path.join(XDG_CONFIG, "claude-profiles")
+CONF_FILE = os.path.join(CONF_DIR, "profiles.json")
+STATE_DIR = os.path.join(XDG_STATE, "claude-profiles")
+LOG_FILE = os.path.join(STATE_DIR, "claude-profiles.log")
+INSTALL_DIR = os.path.join(XDG_DATA, "claude-profiles")
+BACKUP_DIR = os.path.join(INSTALL_DIR, "shortcut-backup")
+APPS_DIR = os.path.join(XDG_DATA, "applications")
+BIN_LINK = os.path.join(HOME, ".local", "bin", "claude-profiles")
+
+# Electron's default userData for Claude Desktop when no --user-data-dir is given.
+DEFAULT_DATA_DIR = os.path.join(XDG_CONFIG, "Claude")
+DEFAULT_NAME = "Default"
+
+BIN_CANDIDATES = [
+    "/usr/lib/claude-desktop/claude-desktop",
+    "/usr/bin/claude-desktop",
+    "/opt/Claude/claude-desktop",
+]
+
+ICON = "claude-desktop"
+KEY_PROFILE = "X-Claude-Profile"
+KEY_MANAGER = "X-Claude-Profiles-Manager"
+NAME_RE = re.compile(r"^\w[\w .\-]{0,39}$")
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{stamp}  {msg}\n")
+    except OSError:
+        pass
+
+
+class ProfileError(Exception):
+    pass
+
+
+# --------------------------------------------------------------- profiles ---
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
+
+
+def pretty(path):
+    """Show paths under $HOME as ~/..."""
+    p = expand(path)
+    if p == HOME or p.startswith(HOME + os.sep):
+        return "~" + p[len(HOME):]
+    return p
+
+
+def load_profiles():
+    """Return an ordered dict: name -> {"data_dir": str, "claude_config_dir": str|None}.
+
+    profiles.json values may be a plain string (the data folder) or an object
+    with "data_dir" and optionally "claude_config_dir".
+    """
+    if not os.path.exists(CONF_FILE):
+        return {}
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ProfileError(f"profiles.json could not be read:\n{CONF_FILE}\n\n{e}")
+    if not isinstance(raw, dict):
+        raise ProfileError(f"profiles.json must contain a JSON object:\n{CONF_FILE}")
+    out = {}
+    for name, val in raw.items():
+        if isinstance(val, str):
+            out[name] = {"data_dir": val, "claude_config_dir": None}
+        elif isinstance(val, dict) and isinstance(val.get("data_dir"), str):
+            out[name] = {"data_dir": val["data_dir"],
+                         "claude_config_dir": val.get("claude_config_dir") or None}
+    return out
+
+
+def save_profiles(profiles):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    raw = {}
+    for name, p in profiles.items():
+        if p.get("claude_config_dir"):
+            raw[name] = {"data_dir": p["data_dir"], "claude_config_dir": p["claude_config_dir"]}
+        else:
+            raw[name] = p["data_dir"]
+    tmp = CONF_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, CONF_FILE)
+
+
+def find_name(profiles, name):
+    """Case-insensitive lookup; returns the stored spelling or None."""
+    for k in profiles:
+        if k.lower() == name.lower():
+            return k
+    return None
+
+
+def validate_name(profiles, name, ignore=None):
+    name = name.strip()
+    if not NAME_RE.match(name):
+        raise ProfileError("Use 1-40 letters, digits, spaces, '.', '-' or '_' for the name, "
+                           "starting with a letter or digit.")
+    if name.lower() == DEFAULT_NAME.lower():
+        raise ProfileError(f"'{DEFAULT_NAME}' is reserved for Claude's own default profile.")
+    clash = find_name(profiles, name)
+    if clash and clash != ignore:
+        raise ProfileError(f"A profile named '{clash}' already exists.")
+    return name
+
+
+def suggest_dir(name):
+    slug = re.sub(r"[^\w.-]+", "-", name.strip()).strip("-") or "Profile"
+    return "~/.config/Claude-" + slug
+
+
+def suggest_code_dir(name):
+    slug = re.sub(r"[^\w.-]+", "-", name.strip().lower()).strip("-") or "profile"
+    return "~/.claude-" + slug
+
+
+def same_dir(a, b):
+    return os.path.realpath(expand(a)) == os.path.realpath(expand(b))
+
+
+# ---------------------------------------------------------------- binary ---
+
+def find_binary():
+    env = os.environ.get("CLAUDE_DESKTOP_BIN")
+    if env:
+        return env if os.access(env, os.X_OK) else None
+    hit = shutil.which("claude-desktop")
+    if hit:
+        return os.path.realpath(hit)
+    for c in BIN_CANDIDATES:
+        if os.access(c, os.X_OK):
+            return c
+    return None
+
+
+# --------------------------------------------------------------- running ---
+
+def running_data_dirs():
+    """Real paths of the data folders that live Claude Desktop main processes use."""
+    found = set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in argv if a]
+        if not argv or os.path.basename(argv[0]) != "claude-desktop":
+            continue
+        if any(a.startswith("--type=") for a in argv):
+            continue  # Chromium helper (renderer, gpu, zygote...)
+        data = None
+        for i, a in enumerate(argv):
+            if a.startswith("--user-data-dir="):
+                data = a.split("=", 1)[1]
+            elif a == "--user-data-dir" and i + 1 < len(argv):
+                data = argv[i + 1]
+        if data is None:
+            data = DEFAULT_DATA_DIR
+        elif not os.path.isabs(data):
+            try:
+                data = os.path.join(os.readlink(f"/proc/{pid}/cwd"), data)
+            except OSError:
+                pass
+        found.add(os.path.realpath(os.path.expanduser(data)))
+    return found
+
+
+def status_of(data_dir, running):
+    real = os.path.realpath(expand(data_dir))
+    if real in running:
+        return "running"
+    if not os.path.isdir(real) or not os.listdir(real):
+        return "new"
+    return ""
+
+
+# ---------------------------------------------------------------- launch ---
+
+def launch(name, extra_args=()):
+    binary = find_binary()
+    if not binary:
+        raise ProfileError("Claude Desktop was not found.\n\n"
+                           "Install the claude-desktop package, or set CLAUDE_DESKTOP_BIN "
+                           "to the path of the executable.")
+    env = os.environ.copy()
+    if name.lower() == DEFAULT_NAME.lower():
+        args = [binary]
+        data_dir = DEFAULT_DATA_DIR
+    else:
+        profiles = load_profiles()
+        key = find_name(profiles, name)
+        if not key:
+            known = ", ".join(profiles) or "(none)"
+            raise ProfileError(f"No profile named '{name}'.\n\nKnown profiles: {known}")
+        p = profiles[key]
+        data_dir = expand(p["data_dir"])
+        if same_dir(data_dir, DEFAULT_DATA_DIR):
+            raise ProfileError(f"Profile '{key}' points at Claude's default folder.\n"
+                               f"Use the '{DEFAULT_NAME}' entry for that one.")
+        os.makedirs(data_dir, exist_ok=True)
+        args = [binary, f"--user-data-dir={data_dir}"]
+        if p.get("claude_config_dir"):
+            code_dir = expand(p["claude_config_dir"])
+            os.makedirs(code_dir, exist_ok=True)
+            env["CLAUDE_CONFIG_DIR"] = code_dir
+        name = key
+    args += [a for a in extra_args if a]
+    log(f"Launching '{name}': {shlex.join(args)}")
+    subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+# ------------------------------------------------------- desktop entries ---
+
+def _desktop_quote(arg):
+    """Quote one argument for a .desktop Exec line (spec: quoting + string escapes)."""
+    arg = arg.replace("%", "%%")
+    if re.fullmatch(r"[\w@%+=:,./-]+", arg):
+        return arg
+    inner = re.sub(r'(["`$\\])', r"\\\1", arg)
+    return '"' + inner.replace("\\", "\\\\") + '"'
+
+
+def _launcher_path():
+    if os.path.exists(BIN_LINK):
+        return BIN_LINK
+    return os.path.realpath(sys.argv[0])
+
+
+def read_desktop(path):
+    """Minimal [Desktop Entry] reader: returns dict of unlocalized keys."""
+    out, group = {}, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    group = line[1:-1]
+                    continue
+                if group == "Desktop Entry" and "=" in line:
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if "[" not in k:
+                        out[k] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def shortcut_dirs():
+    dirs = [APPS_DIR]
+    try:
+        desk = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True,
+                              text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        desk = ""
+    desk = desk or os.path.join(HOME, "Desktop")
+    if os.path.isdir(desk) and desk != HOME:
+        dirs.append(desk)
+    return dirs
+
+
+def iter_desktop_files():
+    for d in shortcut_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if n.endswith(".desktop"):
+                yield os.path.join(d, n)
+
+
+def shortcuts_for(name):
+    return [p for p in iter_desktop_files()
+            if read_desktop(p).get(KEY_PROFILE, "").lower() == name.lower()]
+
+
+def _slug(name):
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not s:
+        s = "p" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return s
+
+
+def write_profile_entry(name, path=None, display=None):
+    if path is None:
+        path = os.path.join(APPS_DIR, f"claude-profile-{_slug(name)}.desktop")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    exec_line = " ".join([_desktop_quote(_launcher_path()), "launch", _desktop_quote(name), "%U"])
+    body = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={display or f'Claude ({name})'}\n"
+        f"Comment=Claude Desktop - {name} profile\n"
+        f"Exec={exec_line}\n"
+        f"Icon={ICON}\n"
+        "Terminal=false\n"
+        "Categories=Utility;Development;\n"
+        "StartupWMClass=com.anthropic.Claude\n"
+        f"{KEY_PROFILE}={name}\n"
+    )
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    _trust(path)
+    return path
+
+
+def write_manager_entry():
+    path = os.path.join(APPS_DIR, "claude-profiles.desktop")
+    os.makedirs(APPS_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Claude Profiles\n"
+            "Comment=Choose, create or delete Claude Desktop profiles\n"
+            f"Exec={_desktop_quote(_launcher_path())} gui\n"
+            f"Icon={ICON}\n"
+            "Terminal=false\n"
+            "Categories=Utility;Development;\n"
+            "Keywords=Claude;Account;Profile;\n"
+            f"{KEY_MANAGER}=true\n"
+        )
+    os.chmod(path, 0o755)
+    return path
+
+
+def _trust(path):
+    # GNOME's desktop-icons extension refuses to run untrusted launchers on ~/Desktop.
+    if not path.startswith(APPS_DIR):
+        subprocess.run(["gio", "set", path, "metadata::trusted", "true"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def refresh_menu():
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", APPS_DIR],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remove_entries(name):
+    for p in shortcuts_for(name):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+# -------------------------------------------------------------- commands ---
+
+def add_profile(name, data_dir=None, code_dir=None, menu=True):
+    profiles = load_profiles()
+    name = validate_name(profiles, name)
+    data_dir = data_dir or suggest_dir(name)
+    if same_dir(data_dir, DEFAULT_DATA_DIR):
+        raise ProfileError("That is Claude's default data folder; pick a different one.")
+    for other, p in profiles.items():
+        if same_dir(p["data_dir"], data_dir):
+            raise ProfileError(f"Profile '{other}' already uses that folder.")
+    profiles[name] = {"data_dir": data_dir, "claude_config_dir": code_dir}
+    save_profiles(profiles)
+    if menu:
+        write_profile_entry(name)
+        refresh_menu()
+    log(f"Added profile '{name}' -> {data_dir}")
+    return name
+
+
+def rename_profile(old, new):
+    profiles = load_profiles()
+    key = find_name(profiles, old)
+    if not key:
+        raise ProfileError(f"No profile named '{old}'.")
+    new = validate_name(profiles, new, ignore=key)
+    if new == key:
+        return key
+    renamed = {}
+    for k, v in profiles.items():
+        renamed[new if k == key else k] = v
+    old_entries = shortcuts_for(key)
+    save_profiles(renamed)
+    for p in old_entries:
+        # Our own generated entries get a fresh filename; imported ones keep theirs.
+        if os.path.basename(p).startswith("claude-profile-"):
+            os.remove(p)
+            write_profile_entry(new)
+        else:
+            write_profile_entry(new, path=p)
+    refresh_menu()
+    log(f"Renamed profile '{key}' -> '{new}'")
+    return new
+
+
+def remove_profile(name):
+    profiles = load_profiles()
+    key = find_name(profiles, name)
+    if not key:
+        raise ProfileError(f"No profile named '{name}'.")
+    p = profiles.pop(key)
+    save_profiles(profiles)
+    remove_entries(key)
+    refresh_menu()
+    log(f"Removed profile '{key}' (data folder kept: {p['data_dir']})")
+    return key, p
+
+
+def safe_to_trash(path):
+    real = os.path.realpath(expand(path))
+    forbidden = {"/", os.path.realpath(HOME), os.path.realpath(XDG_CONFIG),
+                 os.path.realpath(DEFAULT_DATA_DIR)}
+    return os.path.isdir(real) and real not in forbidden and real.startswith(os.path.realpath(HOME) + os.sep)
+
+
+def trash(path):
+    """Move a folder to the desktop trash (recoverable) rather than deleting it."""
+    real = os.path.realpath(expand(path))
+    if not safe_to_trash(real):
+        raise ProfileError(f"Refusing to trash {real}.")
+    r = subprocess.run(["gio", "trash", real], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ProfileError(f"Could not move {real} to the trash:\n{r.stderr.strip()}")
+    log(f"Moved data folder to trash: {real}")
+
+
+def import_shortcuts(convert=True):
+    """Find .desktop launchers that run claude-desktop --user-data-dir=X and register them."""
+    profiles = load_profiles()
+    found = []
+    for path in iter_desktop_files():
+        d = read_desktop(path)
+        if KEY_PROFILE in d or KEY_MANAGER in d:
+            continue
+        exec_line = d.get("Exec", "")
+        if "claude-desktop" not in exec_line or "--user-data-dir" not in exec_line:
+            continue
+        try:
+            argv = shlex.split(exec_line)
+        except ValueError:
+            continue
+        data = None
+        for i, a in enumerate(argv):
+            if a.startswith("--user-data-dir="):
+                data = a.split("=", 1)[1]
+            elif a == "--user-data-dir" and i + 1 < len(argv):
+                data = argv[i + 1]
+        if not data:
+            continue
+        label = d.get("Name") or os.path.splitext(os.path.basename(path))[0]
+        name = re.sub(r"(?i)^claude\s*[-_(:]?\s*|\s*[-_)]?\s*claude$", "", label).strip(" ()-_") or label
+        name = re.sub(r"[^\w .\-]+", "", name).strip() or "Imported"
+        existing = next((k for k, v in profiles.items() if same_dir(v["data_dir"], data)), None)
+        if existing:
+            name = existing
+        else:
+            base, n = name, 2
+            while find_name(profiles, name) or name.lower() == DEFAULT_NAME.lower():
+                name = f"{base}{n}"
+                n += 1
+            profiles[name] = {"data_dir": data, "claude_config_dir": None}
+        found.append((path, name, label))
+    save_profiles(profiles)
+    if convert and found:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        for path, name, label in found:
+            base = os.path.basename(path)
+            shutil.copy2(path, os.path.join(BACKUP_DIR, f"{stamp}__{base}"))
+            with open(os.path.join(BACKUP_DIR, f"{stamp}__{base}.origin"), "w") as f:
+                f.write(path + "\n")
+            write_profile_entry(name, path=path, display=label)
+    return found
+
+
+def cmd_setup(args):
+    print("\nClaude multi-profile setup (Linux)\n----------------------------------")
+    binary = find_binary()
+    print(f"  [ok] Claude Desktop: {binary}" if binary else
+          "  [!]  Claude Desktop not found - setup continues, install it before launching.")
+    try:
+        found = import_shortcuts(convert=not args.no_convert)
+    except ProfileError as e:
+        print(f"  [!]  {e}")
+        return 1
+    for path, name, _ in found:
+        print(f"  [ok] Found launcher {pretty(path)} -> profile '{name}'")
+    if found and not args.no_convert:
+        print(f"       Originals backed up to {pretty(BACKUP_DIR)}")
+    for spec in args.add or []:
+        if "=" in spec:
+            n, d = spec.split("=", 1)
+        else:
+            n, d = spec, None
+        try:
+            if find_name(load_profiles(), n.strip()):
+                print(f"  [ok] Profile '{n.strip()}' already registered")
+                continue
+            n = add_profile(n.strip(), d.strip() if d else None, menu=False)
+            print(f"  [ok] Registered profile '{n}'")
+        except ProfileError as e:
+            print(f"  [!]  {n}: {e}")
+    profiles = load_profiles()
+    for name in profiles:
+        if not shortcuts_for(name):
+            write_profile_entry(name)
+    write_manager_entry()
+    refresh_menu()
+    print(f"  [ok] App menu entries written to {pretty(APPS_DIR)}")
+    print(f"  [ok] Config: {pretty(CONF_FILE)} ({len(profiles)} profile(s))\n")
+    for name, p in profiles.items():
+        print(f"    {name:<16} {pretty(p['data_dir'])}")
+    print("\n  Open the picker: search 'Claude Profiles' in Activities, or run: claude-profiles\n")
+    return 0
+
+
+def cmd_list(_args):
+    running = running_data_dirs()
+    rows = [(DEFAULT_NAME, DEFAULT_DATA_DIR, None)]
+    rows += [(n, p["data_dir"], p.get("claude_config_dir")) for n, p in load_profiles().items()]
+    w = max(len(r[0]) for r in rows) + 2
+    for name, d, code in rows:
+        st = status_of(d, running)
+        extra = f"  (CLAUDE_CONFIG_DIR={pretty(code)})" if code else ""
+        print(f"{name:<{w}}{pretty(d):<40} {st}{extra}")
+    return 0
+
+
+def cmd_code(args):
+    profiles = load_profiles()
+    key = find_name(profiles, args.name)
+    if not key:
+        raise ProfileError(f"No profile named '{args.name}'.")
+    code_dir = profiles[key].get("claude_config_dir") or suggest_code_dir(key)
+    if not profiles[key].get("claude_config_dir"):
+        profiles[key]["claude_config_dir"] = code_dir
+        save_profiles(profiles)
+        print(f"Profile '{key}' now keeps Claude Code settings in {code_dir}", file=sys.stderr)
+    code_dir = expand(code_dir)
+    os.makedirs(code_dir, exist_ok=True)
+    claude = shutil.which("claude")
+    if not claude:
+        raise ProfileError("The Claude Code CLI ('claude') is not on your PATH.")
+    env = os.environ.copy()
+    env["CLAUDE_CONFIG_DIR"] = code_dir
+    os.execve(claude, [claude] + args.rest, env)
+
+
+def cmd_doctor(_args):
+    print(f"Claude Desktop binary : {find_binary() or 'NOT FOUND'}")
+    print(f"Default data folder   : {DEFAULT_DATA_DIR}")
+    print(f"Config file           : {CONF_FILE} ({'exists' if os.path.exists(CONF_FILE) else 'missing'})")
+    print(f"Log file              : {LOG_FILE}")
+    print(f"Running data folders  : {', '.join(sorted(running_data_dirs())) or '(none)'}")
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa: F401
+        print("GTK 3 (python3-gi)    : ok")
+    except Exception as e:  # noqa: BLE001
+        print(f"GTK 3 (python3-gi)    : missing ({e}) - sudo apt install python3-gi gir1.2-gtk-3.0")
+    for name in load_profiles():
+        print(f"Menu entries '{name}' : {', '.join(pretty(p) for p in shortcuts_for(name)) or '(none)'}")
+    return 0
+
+
+def cmd_uninstall(args):
+    # Restore converted launchers from backup, remove the ones we generated.
+    restored = set()
+    if os.path.isdir(BACKUP_DIR):
+        for f in sorted(os.listdir(BACKUP_DIR)):
+            if not f.endswith(".origin"):
+                continue
+            with open(os.path.join(BACKUP_DIR, f)) as fh:
+                origin = fh.read().strip()
+            backup = os.path.join(BACKUP_DIR, f[:-len(".origin")])
+            if origin and os.path.exists(backup) and origin not in restored:
+                shutil.copy2(backup, origin)
+                restored.add(origin)
+                print(f"  restored {pretty(origin)}")
+    for p in list(iter_desktop_files()):
+        if p in restored:
+            continue
+        d = read_desktop(p)
+        if KEY_PROFILE in d or KEY_MANAGER in d:
+            os.remove(p)
+            print(f"  removed  {pretty(p)}")
+    refresh_menu()
+    if os.path.islink(BIN_LINK):
+        os.remove(BIN_LINK)
+        print(f"  removed  {pretty(BIN_LINK)}")
+    if os.path.isdir(INSTALL_DIR):
+        shutil.rmtree(INSTALL_DIR)
+        print(f"  removed  {pretty(INSTALL_DIR)}")
+    if args.purge_config and os.path.isdir(CONF_DIR):
+        shutil.rmtree(CONF_DIR)
+        print(f"  removed  {pretty(CONF_DIR)}")
+    else:
+        print(f"  kept     {pretty(CONF_FILE)}")
+    print("  Profile data folders were not touched.")
+    return 0
+
+
+# -------------------------------------------------------------------- GUI ---
+
+CSS = b"""
+.title { font-size: 20px; font-weight: bold; }
+.subtitle { opacity: 0.75; }
+.statusbar { opacity: 0.7; font-size: 12px; }
+button.launch { background-image: none; background-color: #d97757; color: #ffffff;
+                border-color: #b85f42; }
+button.launch:hover { background-color: #e0866a; }
+button.launch:disabled { opacity: 0.5; }
+button { min-height: 30px; padding-left: 14px; padding-right: 14px; }
+"""
+
+
+def run_gui():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk, GLib, Pango
+    except (ImportError, ValueError) as e:
+        print(f"GTK 3 is not available ({e}).\nInstall it with: sudo apt install python3-gi gir1.2-gtk-3.0",
+              file=sys.stderr)
+        return 1
+
+    settings = Gtk.Settings.get_default()
+    if settings is not None:
+        settings.set_property("gtk-application-prefer-dark-theme", True)
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    GREEN = "#7fc98a"
+
+    class Picker(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="Claude Profiles")
+            self.set_default_size(700, 470)
+            self.set_icon_name(ICON)
+            self.connect("destroy", Gtk.main_quit)
+            self.connect("key-press-event", self.on_key)
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=18)
+            self.add(outer)
+
+            title = Gtk.Label(label="Claude Profiles", xalign=0)
+            title.get_style_context().add_class("title")
+            sub = Gtk.Label(label="Pick an account to open. Double-click to launch, F2 to rename.", xalign=0)
+            sub.get_style_context().add_class("subtitle")
+            outer.pack_start(title, False, False, 0)
+            outer.pack_start(sub, False, False, 0)
+
+            # name, shown folder, status, is_default, weight, color
+            self.store = Gtk.ListStore(str, str, str, bool, int, str)
+            self.view = Gtk.TreeView(model=self.store)
+            self.view.set_headers_visible(True)
+            self.view.connect("row-activated", lambda *_: self.do_launch())
+            self.view.get_selection().connect("changed", lambda *_: self.update_buttons())
+            for i, (heading, expand_col) in enumerate([("Profile", False), ("Data folder", True), ("Status", False)]):
+                cell = Gtk.CellRendererText(ypad=5, xpad=6)
+                if i == 1:
+                    cell.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
+                col = Gtk.TreeViewColumn(heading, cell, text=i, foreground=5)
+                if i == 0:
+                    col.add_attribute(cell, "weight", 4)
+                    col.set_min_width(150)
+                col.set_expand(expand_col)
+                col.set_resizable(True)
+                self.view.append_column(col)
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_shadow_type(Gtk.ShadowType.IN)
+            scroll.add(self.view)
+            outer.pack_start(scroll, True, True, 4)
+
+            buttons = Gtk.Box(spacing=8)
+            self.btn = {}
+            for key, label, cb in [("launch", "Launch", self.do_launch), ("new", "New…", self.do_new),
+                                   ("rename", "Rename", self.do_rename), ("delete", "Delete", self.do_delete),
+                                   ("folder", "Open folder", self.do_folder), ("refresh", "Refresh", self.refresh)]:
+                b = Gtk.Button(label=label)
+                b.connect("clicked", lambda _b, f=cb: f())
+                buttons.pack_start(b, True, True, 0)
+                self.btn[key] = b
+            self.btn["launch"].get_style_context().add_class("launch")
+            outer.pack_start(buttons, False, False, 4)
+
+            self.status = Gtk.Label(xalign=0)
+            self.status.get_style_context().add_class("statusbar")
+            outer.pack_start(self.status, False, False, 0)
+
+            self.refresh()
+            GLib.timeout_add_seconds(3, self.refresh_status)
+
+        # ---- data ----
+        def selected(self):
+            model, it = self.view.get_selection().get_selected()
+            if it is None:
+                return None, False
+            return model[it][0], model[it][3]
+
+        def refresh(self, keep=None):
+            keep = keep or self.selected()[0]
+            try:
+                profiles = load_profiles()
+            except ProfileError as e:
+                self.error(str(e))
+                profiles = {}
+            running = running_data_dirs()
+            self.store.clear()
+            rows = [(n, p["data_dir"], False) for n, p in profiles.items()]
+            rows.append((DEFAULT_NAME, DEFAULT_DATA_DIR, True))
+            select_it = None
+            for name, d, is_default in rows:
+                st = status_of(d, running)
+                color = GREEN if st == "running" else None
+                label = f"{name} (built-in)" if is_default else name
+                it = self.store.append([label, pretty(d), st, is_default,
+                                        Pango.Weight.BOLD if st == "running" else Pango.Weight.NORMAL, color])
+                if self.row_name(label, is_default) == keep:
+                    select_it = it
+            if select_it is None and len(self.store):
+                select_it = self.store.get_iter_first()
+            if select_it is not None:
+                self.view.get_selection().select_iter(select_it)
+            self.status.set_text(f"{len(profiles)} profile(s)  -  {pretty(CONF_FILE)}")
+            self.update_buttons()
+            return True
+
+        def refresh_status(self):
+            running = running_data_dirs()
+            profiles = load_profiles() if os.path.exists(CONF_FILE) else {}
+            for row in self.store:
+                name = self.row_name(row[0], row[3])
+                d = DEFAULT_DATA_DIR if row[3] else profiles.get(name, {}).get("data_dir")
+                if d is None:
+                    continue
+                st = status_of(d, running)
+                row[2] = st
+                row[4] = Pango.Weight.BOLD if st == "running" else Pango.Weight.NORMAL
+                row[5] = GREEN if st == "running" else None
+            return True
+
+        @staticmethod
+        def row_name(label, is_default):
+            return DEFAULT_NAME if is_default else label
+
+        def update_buttons(self):
+            label, is_default = self.selected()
+            has = label is not None
+            for k in ("launch", "folder"):
+                self.btn[k].set_sensitive(has)
+            for k in ("rename", "delete"):
+                self.btn[k].set_sensitive(has and not is_default)
+
+        # ---- dialogs ----
+        def error(self, msg):
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                                  buttons=Gtk.ButtonsType.OK, text="Claude Profiles")
+            d.format_secondary_text(msg)
+            d.run()
+            d.destroy()
+
+        def confirm(self, title, msg, ok_label, destructive=False):
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.NONE, text=title)
+            d.format_secondary_text(msg)
+            d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            ok = d.add_button(ok_label, Gtk.ResponseType.OK)
+            if destructive:
+                ok.get_style_context().add_class("destructive-action")
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+            r = d.run()
+            d.destroy()
+            return r == Gtk.ResponseType.OK
+
+        # ---- actions ----
+        def do_launch(self):
+            label, is_default = self.selected()
+            if label is None:
+                return
+            name = self.row_name(label, is_default)
+            try:
+                launch(name)
+            except ProfileError as e:
+                self.error(str(e))
+                return
+            self.destroy()  # like the Windows picker: close as soon as Claude starts
+
+        def do_new(self):
+            d = Gtk.Dialog(title="New profile", transient_for=self, modal=True)
+            d.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+            d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            create = d.add_button("Create", Gtk.ResponseType.OK)
+            create.get_style_context().add_class("suggested-action")
+            d.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=10, row_spacing=10, margin=16)
+            d.get_content_area().add(grid)
+
+            name_e = Gtk.Entry(activates_default=True, placeholder_text="e.g. Work")
+            dir_e = Gtk.Entry(hexpand=True, width_chars=34)
+            browse = Gtk.Button(label="Browse…")
+            code_cb = Gtk.CheckButton(label="Separate Claude Code settings too (CLAUDE_CONFIG_DIR)")
+            code_cb.set_tooltip_text("Gives this profile its own ~/.claude-style folder, so Claude Code "
+                                     "history and settings don't mix with your other accounts.")
+            menu_cb = Gtk.CheckButton(label="Add to the app menu", active=True)
+            hint = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
+            hint.set_markup("<small>A new, empty folder means a clean Claude install: you sign in once, "
+                            "and that login stays separate from your other profiles.</small>")
+            grid.attach(Gtk.Label(label="Name", xalign=1), 0, 0, 1, 1)
+            grid.attach(name_e, 1, 0, 2, 1)
+            grid.attach(Gtk.Label(label="Data folder", xalign=1), 0, 1, 1, 1)
+            grid.attach(dir_e, 1, 1, 1, 1)
+            grid.attach(browse, 2, 1, 1, 1)
+            grid.attach(code_cb, 1, 2, 2, 1)
+            grid.attach(menu_cb, 1, 3, 2, 1)
+            grid.attach(hint, 1, 4, 2, 1)
+
+            state = {"auto": True}
+
+            def on_name(_e):
+                if state["auto"]:
+                    dir_e.set_text(suggest_dir(name_e.get_text() or "Profile"))
+                    state["auto"] = True
+
+            def on_dir(_e):
+                if dir_e.has_focus():
+                    state["auto"] = False
+
+            def on_browse(_b):
+                fc = Gtk.FileChooserDialog(title="Choose a data folder", transient_for=d,
+                                           action=Gtk.FileChooserAction.SELECT_FOLDER)
+                fc.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+                fc.set_create_folders(True)
+                fc.set_current_folder(XDG_CONFIG)
+                if fc.run() == Gtk.ResponseType.OK:
+                    dir_e.set_text(pretty(fc.get_filename()))
+                    state["auto"] = False
+                fc.destroy()
+
+            name_e.connect("changed", on_name)
+            dir_e.connect("changed", on_dir)
+            browse.connect("clicked", on_browse)
+            dir_e.set_text(suggest_dir("Profile"))
+            d.show_all()
+
+            while d.run() == Gtk.ResponseType.OK:
+                name = name_e.get_text().strip()
+                try:
+                    code = suggest_code_dir(name) if code_cb.get_active() else None
+                    name = add_profile(name, dir_e.get_text().strip() or None, code, menu=menu_cb.get_active())
+                except ProfileError as e:
+                    self.error(str(e))
+                    continue
+                d.destroy()
+                self.refresh(keep=name)
+                return
+            d.destroy()
+
+        def do_rename(self):
+            label, is_default = self.selected()
+            if label is None or is_default:
+                return
+            d = Gtk.Dialog(title="Rename profile", transient_for=self, modal=True)
+            d.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+            d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            ok = d.add_button("Rename", Gtk.ResponseType.OK)
+            ok.get_style_context().add_class("suggested-action")
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = d.get_content_area()
+            box.set_spacing(8)
+            box.set_border_width(16)
+            box.add(Gtk.Label(label=f"New name for '{label}'. The data folder and its login are not changed.",
+                              xalign=0, wrap=True))
+            e = Gtk.Entry(text=label, activates_default=True)
+            box.add(e)
+            d.show_all()
+            while d.run() == Gtk.ResponseType.OK:
+                try:
+                    new = rename_profile(label, e.get_text())
+                except ProfileError as err:
+                    self.error(str(err))
+                    continue
+                d.destroy()
+                self.refresh(keep=new)
+                return
+            d.destroy()
+
+        def do_delete(self):
+            label, is_default = self.selected()
+            if label is None or is_default:
+                return
+            profiles = load_profiles()
+            p = profiles.get(label)
+            if p is None:
+                return self.refresh()
+            if status_of(p["data_dir"], running_data_dirs()) == "running":
+                self.error(f"'{label}' is running. Quit that Claude window first.")
+                return
+            if not self.confirm(f"Remove profile '{label}'?",
+                                "Its app menu entry is removed. The data folder is kept, so you can "
+                                f"add it again later:\n{pretty(p['data_dir'])}", "Remove", destructive=True):
+                return
+            try:
+                remove_profile(label)
+            except ProfileError as e:
+                self.error(str(e))
+                return
+            if safe_to_trash(p["data_dir"]) and self.confirm(
+                    "Also move its data folder to the Trash?",
+                    f"{pretty(p['data_dir'])}\n\nThis signs that account out of this profile. "
+                    "You can restore the folder from the Trash until you empty it.",
+                    "Move to Trash", destructive=True):
+                try:
+                    trash(p["data_dir"])
+                except ProfileError as e:
+                    self.error(str(e))
+            self.refresh()
+
+        def do_folder(self):
+            label, is_default = self.selected()
+            if label is None:
+                return
+            d = DEFAULT_DATA_DIR if is_default else load_profiles().get(label, {}).get("data_dir")
+            if not d:
+                return
+            path = expand(d)
+            os.makedirs(path, exist_ok=True)
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+
+        def on_key(self, _w, ev):
+            k = Gdk.keyval_name(ev.keyval)
+            if k == "F2":
+                self.do_rename()
+            elif k == "Delete":
+                self.do_delete()
+            elif k == "F5":
+                self.refresh()
+            elif k == "Escape":
+                self.destroy()
+            else:
+                return False
+            return True
+
+    win = Picker()
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+def gui_error(msg):
+    """Show an error when launched from a menu entry (no terminal to print to)."""
+    log(f"ERROR: {msg}")
+    print(msg, file=sys.stderr)
+    if sys.stderr.isatty() or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return
+    if shutil.which("zenity"):
+        subprocess.run(["zenity", "--error", "--title=Claude Profiles", "--no-markup", f"--text={msg}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------------------- main ---
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="claude-profiles",
+                                 description="Run several Claude Desktop accounts side by side.")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("gui", help="open the profile picker (default)")
+    p = sub.add_parser("launch", help="start Claude Desktop with a profile")
+    p.add_argument("name")
+    p.add_argument("urls", nargs="*", help="claude:// links to pass through")
+    sub.add_parser("list", help="list profiles")
+    p = sub.add_parser("add", help="register a profile")
+    p.add_argument("name")
+    p.add_argument("data_dir", nargs="?")
+    p.add_argument("--code", action="store_true", help="also give it its own CLAUDE_CONFIG_DIR")
+    p.add_argument("--no-menu", action="store_true", help="don't create an app menu entry")
+    p = sub.add_parser("rename", help="rename a profile")
+    p.add_argument("old")
+    p.add_argument("new")
+    p = sub.add_parser("remove", help="unregister a profile (the data folder is kept)")
+    p.add_argument("name")
+    p = sub.add_parser("code", help="run the Claude Code CLI with a profile's CLAUDE_CONFIG_DIR")
+    p.add_argument("name")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("setup", help="import existing launchers and write menu entries")
+    p.add_argument("--add", action="append", metavar="NAME[=DIR]")
+    p.add_argument("--no-convert", action="store_true", help="leave existing .desktop files untouched")
+    sub.add_parser("doctor", help="show detection results")
+    p = sub.add_parser("uninstall", help="remove menu entries and the installed script")
+    p.add_argument("--purge-config", action="store_true", help="also delete profiles.json")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd in (None, "gui"):
+            return run_gui()
+        if args.cmd == "launch":
+            launch(args.name, args.urls)
+            return 0
+        if args.cmd == "list":
+            return cmd_list(args)
+        if args.cmd == "add":
+            n = add_profile(args.name, args.data_dir,
+                            suggest_code_dir(args.name) if args.code else None, menu=not args.no_menu)
+            print(f"Added '{n}'. Start it with: claude-profiles launch {shlex.quote(n)}")
+            return 0
+        if args.cmd == "rename":
+            print(f"Renamed to '{rename_profile(args.old, args.new)}'.")
+            return 0
+        if args.cmd == "remove":
+            key, p = remove_profile(args.name)
+            print(f"Removed '{key}'. Data folder kept: {pretty(p['data_dir'])}")
+            return 0
+        if args.cmd == "code":
+            if args.rest and args.rest[0] == "--":
+                args.rest = args.rest[1:]
+            return cmd_code(args)
+        if args.cmd == "setup":
+            return cmd_setup(args)
+        if args.cmd == "doctor":
+            return cmd_doctor(args)
+        if args.cmd == "uninstall":
+            return cmd_uninstall(args)
+    except ProfileError as e:
+        if args.cmd == "launch":
+            gui_error(str(e))
+        else:
+            print(f"claude-profiles: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
