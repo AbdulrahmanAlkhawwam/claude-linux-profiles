@@ -664,15 +664,33 @@ def cmd_uninstall(args):
 
 # -------------------------------------------------------------------- GUI ---
 
+# Styling is scoped to the picker's own widgets (.cp-*), so the theme's
+# title-bar buttons (minimize / maximize / close) stay exactly as the system
+# draws them in every other app.
 CSS = b"""
-.title { font-size: 20px; font-weight: bold; }
-.subtitle { opacity: 0.75; }
-.statusbar { opacity: 0.7; font-size: 12px; }
-button.launch { background-image: none; background-color: #d97757; color: #ffffff;
-                border-color: #b85f42; }
-button.launch:hover { background-color: #e0866a; }
-button.launch:disabled { opacity: 0.5; }
-button { min-height: 30px; padding-left: 14px; padding-right: 14px; }
+.cp-list { background-color: transparent; }
+.cp-list row { padding: 10px 12px; border-radius: 10px; margin: 2px 0; }
+.cp-card { border-radius: 12px; border: 1px solid alpha(currentColor, 0.12);
+           background-color: alpha(currentColor, 0.03); padding: 6px; }
+.cp-avatar { border-radius: 999px; min-width: 40px; min-height: 40px;
+             font-weight: bold; font-size: 16px; color: #ffffff; }
+.cp-av0 { background-color: #d97757; }  .cp-av1 { background-color: #3584e4; }
+.cp-av2 { background-color: #2ec27e; }  .cp-av3 { background-color: #9141ac; }
+.cp-av4 { background-color: #e5a50a; }  .cp-av5 { background-color: #e66100; }
+.cp-av6 { background-color: #1c71d8; }  .cp-av7 { background-color: #c061cb; }
+.cp-avdefault { background-color: alpha(currentColor, 0.25); }
+.cp-name { font-weight: bold; font-size: 15px; }
+.cp-path { opacity: 0.6; font-size: 12px; }
+.cp-pill { border-radius: 999px; padding: 2px 10px; font-size: 11px; font-weight: bold; }
+.cp-running { background-color: alpha(#2ec27e, 0.18); color: #57e389; }
+.cp-new { background-color: alpha(currentColor, 0.10); }
+.cp-heading { font-size: 18px; font-weight: bold; }
+.cp-hint { opacity: 0.65; }
+.cp-footer { opacity: 0.55; font-size: 11px; }
+button.cp-launch { background-image: none; background-color: #d97757; color: #ffffff;
+                   border-color: #c4643f; font-weight: bold; min-width: 120px; }
+button.cp-launch:hover { background-color: #e3876a; }
+button.cp-launch:disabled { background-color: alpha(#d97757, 0.4); color: alpha(#ffffff, 0.6); }
 """
 
 
@@ -686,70 +704,144 @@ def run_gui():
               file=sys.stderr)
         return 1
 
+    # Follow the desktop's light/dark choice instead of forcing one.
     settings = Gtk.Settings.get_default()
-    if settings is not None:
+    try:
+        scheme = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                                capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        scheme = ""
+    if settings is not None and "dark" in scheme:
         settings.set_property("gtk-application-prefer-dark-theme", True)
     provider = Gtk.CssProvider()
     provider.load_from_data(CSS)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    GREEN = "#7fc98a"
+    def avatar_class(name):
+        return "cp-av" + str(int(hashlib.sha1(name.encode("utf-8")).hexdigest(), 16) % 8)
+
+    class ProfileRow(Gtk.ListBoxRow):
+        def __init__(self, name, data_dir, is_default):
+            super().__init__()
+            self.name, self.data_dir, self.is_default = name, data_dir, is_default
+            box = Gtk.Box(spacing=14)
+            self.add(box)
+
+            initial = (name.strip()[:1] or "?").upper()
+            av = Gtk.Label(label=initial)
+            av.set_valign(Gtk.Align.CENTER)
+            ctx = av.get_style_context()
+            ctx.add_class("cp-avatar")
+            ctx.add_class("cp-avdefault" if is_default else avatar_class(name))
+            box.pack_start(av, False, False, 0)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_valign(Gtk.Align.CENTER)
+            title = Gtk.Label(label=("Default" if is_default else name), xalign=0)
+            title.set_ellipsize(Pango.EllipsizeMode.END)
+            title.get_style_context().add_class("cp-name")
+            sub = pretty(data_dir) + ("   ·   your normal Claude" if is_default else "")
+            path = Gtk.Label(label=sub, xalign=0)
+            path.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            path.get_style_context().add_class("cp-path")
+            text.pack_start(title, False, False, 0)
+            text.pack_start(path, False, False, 0)
+            box.pack_start(text, True, True, 0)
+
+            self.pill = Gtk.Label()
+            self.pill.set_valign(Gtk.Align.CENTER)
+            self.pill.get_style_context().add_class("cp-pill")
+            box.pack_end(self.pill, False, False, 0)
+
+        def set_status(self, st):
+            ctx = self.pill.get_style_context()
+            ctx.remove_class("cp-running")
+            ctx.remove_class("cp-new")
+            if st == "running":
+                self.pill.set_text("● Running")
+                ctx.add_class("cp-running")
+                self.pill.show()
+            elif st == "new":
+                self.pill.set_text("Not signed in yet")
+                ctx.add_class("cp-new")
+                self.pill.show()
+            else:
+                self.pill.hide()
 
     class Picker(Gtk.Window):
         def __init__(self):
             super().__init__(title="Claude Profiles")
-            self.set_default_size(700, 470)
+            self.set_default_size(620, 520)
             self.set_icon_name(ICON)
             self.connect("destroy", Gtk.main_quit)
             self.connect("key-press-event", self.on_key)
 
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=18)
+            # Standard GNOME header bar: the window buttons come from the theme
+            # and follow the desktop's button layout setting.
+            hb = Gtk.HeaderBar(title="Claude Profiles", show_close_button=True)
+            hb.set_subtitle("Claude Desktop accounts")
+            self.set_titlebar(hb)
+            self.btn = {}
+            new_b = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.BUTTON)
+            new_b.set_tooltip_text("New profile (Ctrl+N)")
+            new_b.connect("clicked", lambda _b: self.do_new())
+            hb.pack_start(new_b)
+            ref_b = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
+            ref_b.set_tooltip_text("Refresh (F5)")
+            ref_b.connect("clicked", lambda _b: self.refresh())
+            hb.pack_end(ref_b)
+            self.btn["new"], self.btn["refresh"] = new_b, ref_b
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=20)
             self.add(outer)
 
-            title = Gtk.Label(label="Claude Profiles", xalign=0)
-            title.get_style_context().add_class("title")
-            sub = Gtk.Label(label="Pick an account to open. Double-click to launch, F2 to rename.", xalign=0)
-            sub.get_style_context().add_class("subtitle")
-            outer.pack_start(title, False, False, 0)
-            outer.pack_start(sub, False, False, 0)
+            heading = Gtk.Label(label="Choose an account", xalign=0)
+            heading.get_style_context().add_class("cp-heading")
+            hint = Gtk.Label(label="Each profile is a separate Claude login. Double-click or press Enter "
+                                   "to open, F2 to rename.", xalign=0, wrap=True)
+            hint.get_style_context().add_class("cp-hint")
+            outer.pack_start(heading, False, False, 0)
+            outer.pack_start(hint, False, False, 0)
 
-            # name, shown folder, status, is_default, weight, color
-            self.store = Gtk.ListStore(str, str, str, bool, int, str)
-            self.view = Gtk.TreeView(model=self.store)
-            self.view.set_headers_visible(True)
-            self.view.connect("row-activated", lambda *_: self.do_launch())
-            self.view.get_selection().connect("changed", lambda *_: self.update_buttons())
-            for i, (heading, expand_col) in enumerate([("Profile", False), ("Data folder", True), ("Status", False)]):
-                cell = Gtk.CellRendererText(ypad=5, xpad=6)
-                if i == 1:
-                    cell.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
-                col = Gtk.TreeViewColumn(heading, cell, text=i, foreground=5)
-                if i == 0:
-                    col.add_attribute(cell, "weight", 4)
-                    col.set_min_width(150)
-                col.set_expand(expand_col)
-                col.set_resizable(True)
-                self.view.append_column(col)
-            scroll = Gtk.ScrolledWindow()
-            scroll.set_shadow_type(Gtk.ShadowType.IN)
-            scroll.add(self.view)
-            outer.pack_start(scroll, True, True, 4)
+            self.listbox = Gtk.ListBox()
+            self.listbox.get_style_context().add_class("cp-list")
+            self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.listbox.set_activate_on_single_click(False)
+            self.listbox.connect("row-activated", lambda *_: self.do_launch())
+            self.listbox.connect("row-selected", lambda *_: self.update_buttons())
+            self.listbox.set_placeholder(Gtk.Label(label="No profiles"))
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroll.add(self.listbox)
+            card = Gtk.Box()
+            card.get_style_context().add_class("cp-card")
+            card.pack_start(scroll, True, True, 0)
+            outer.pack_start(card, True, True, 4)
 
-            buttons = Gtk.Box(spacing=8)
-            self.btn = {}
-            for key, label, cb in [("launch", "Launch", self.do_launch), ("new", "New…", self.do_new),
-                                   ("rename", "Rename", self.do_rename), ("delete", "Delete", self.do_delete),
-                                   ("folder", "Open folder", self.do_folder), ("refresh", "Refresh", self.refresh)]:
+            self.empty_hint = Gtk.Label(xalign=0, wrap=True)
+            self.empty_hint.set_markup("<small>Tip: click <b>+</b> to add another account. It opens in its "
+                                       "own window next to this one.</small>")
+            self.empty_hint.get_style_context().add_class("cp-hint")
+            outer.pack_start(self.empty_hint, False, False, 0)
+
+            actions = Gtk.Box(spacing=8)
+            for key, label, cb in [("rename", "Rename", self.do_rename),
+                                   ("delete", "Delete", self.do_delete),
+                                   ("folder", "Open Folder", self.do_folder)]:
                 b = Gtk.Button(label=label)
                 b.connect("clicked", lambda _b, f=cb: f())
-                buttons.pack_start(b, True, True, 0)
+                actions.pack_start(b, False, False, 0)
                 self.btn[key] = b
-            self.btn["launch"].get_style_context().add_class("launch")
-            outer.pack_start(buttons, False, False, 4)
+            self.btn["delete"].get_style_context().add_class("destructive-action")
+            launch_b = Gtk.Button(label="Launch")
+            launch_b.get_style_context().add_class("cp-launch")
+            launch_b.connect("clicked", lambda _b: self.do_launch())
+            actions.pack_end(launch_b, False, False, 0)
+            self.btn["launch"] = launch_b
+            outer.pack_start(actions, False, False, 4)
 
             self.status = Gtk.Label(xalign=0)
-            self.status.get_style_context().add_class("statusbar")
+            self.status.get_style_context().add_class("cp-footer")
             outer.pack_start(self.status, False, False, 0)
 
             self.refresh()
@@ -757,10 +849,10 @@ def run_gui():
 
         # ---- data ----
         def selected(self):
-            model, it = self.view.get_selection().get_selected()
-            if it is None:
+            row = self.listbox.get_selected_row()
+            if row is None:
                 return None, False
-            return model[it][0], model[it][3]
+            return row.name, row.is_default
 
         def refresh(self, keep=None):
             keep = keep or self.selected()[0]
@@ -769,39 +861,34 @@ def run_gui():
             except ProfileError as e:
                 self.error(str(e))
                 profiles = {}
+            for child in self.listbox.get_children():
+                self.listbox.remove(child)
             running = running_data_dirs()
-            self.store.clear()
             rows = [(n, p["data_dir"], False) for n, p in profiles.items()]
             rows.append((DEFAULT_NAME, DEFAULT_DATA_DIR, True))
-            select_it = None
+            select = None
             for name, d, is_default in rows:
-                st = status_of(d, running)
-                color = GREEN if st == "running" else None
-                label = f"{name} (built-in)" if is_default else name
-                it = self.store.append([label, pretty(d), st, is_default,
-                                        Pango.Weight.BOLD if st == "running" else Pango.Weight.NORMAL, color])
-                if self.row_name(label, is_default) == keep:
-                    select_it = it
-            if select_it is None and len(self.store):
-                select_it = self.store.get_iter_first()
-            if select_it is not None:
-                self.view.get_selection().select_iter(select_it)
-            self.status.set_text(f"{len(profiles)} profile(s)  -  {pretty(CONF_FILE)}")
+                row = ProfileRow(name, d, is_default)
+                self.listbox.add(row)
+                row.show_all()
+                row.set_status(status_of(d, running))
+                if name == keep:
+                    select = row
+            if select is None:
+                select = self.listbox.get_row_at_index(0)
+            if select is not None:
+                self.listbox.select_row(select)
+                select.grab_focus()
+            self.empty_hint.set_visible(not profiles)
+            n = len(profiles)
+            self.status.set_text(f"{n} extra profile{'s' if n != 1 else ''}  ·  {pretty(CONF_FILE)}")
             self.update_buttons()
             return True
 
         def refresh_status(self):
             running = running_data_dirs()
-            profiles = load_profiles() if os.path.exists(CONF_FILE) else {}
-            for row in self.store:
-                name = self.row_name(row[0], row[3])
-                d = DEFAULT_DATA_DIR if row[3] else profiles.get(name, {}).get("data_dir")
-                if d is None:
-                    continue
-                st = status_of(d, running)
-                row[2] = st
-                row[4] = Pango.Weight.BOLD if st == "running" else Pango.Weight.NORMAL
-                row[5] = GREEN if st == "running" else None
+            for row in self.listbox.get_children():
+                row.set_status(status_of(row.data_dir, running))
             return True
 
         @staticmethod
@@ -809,12 +896,15 @@ def run_gui():
             return DEFAULT_NAME if is_default else label
 
         def update_buttons(self):
-            label, is_default = self.selected()
-            has = label is not None
+            name, is_default = self.selected()
+            has = name is not None
             for k in ("launch", "folder"):
                 self.btn[k].set_sensitive(has)
             for k in ("rename", "delete"):
                 self.btn[k].set_sensitive(has and not is_default)
+            if has:
+                self.btn["launch"].set_label("Launch Default" if is_default else f"Launch {name}"
+                                             if len(name) <= 14 else "Launch")
 
         # ---- dialogs ----
         def error(self, msg):
@@ -994,7 +1084,9 @@ def run_gui():
 
         def on_key(self, _w, ev):
             k = Gdk.keyval_name(ev.keyval)
-            if k == "F2":
+            if k in ("n", "N") and ev.state & Gdk.ModifierType.CONTROL_MASK:
+                self.do_new()
+            elif k == "F2":
                 self.do_rename()
             elif k == "Delete":
                 self.do_delete()
