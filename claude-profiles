@@ -346,15 +346,23 @@ def write_profile_entry(name, path=None, display=None):
         f"Exec={exec_line}\n"
         f"Icon={ICON}\n"
         "Terminal=false\n"
-        "Categories=Utility;Development;\n"
-        "StartupWMClass=com.anthropic.Claude\n"
+        "Categories=Utility;\n"
+        f"Keywords=Claude;AI;Profile;Account;{_keyword(name)};\n"
         f"{KEY_PROFILE}={name}\n"
     )
-    with open(path, "w", encoding="utf-8") as f:
+    # No StartupWMClass: sharing Claude's own (com.anthropic.Claude) can make GNOME
+    # Shell treat this entry as a duplicate of the main app and leave it out of search.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(body)
-    os.chmod(path, 0o755)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
     _trust(path)
     return path
+
+
+def _keyword(name):
+    return re.sub(r"[;\\]", "", name)
 
 
 def write_manager_entry():
@@ -369,7 +377,7 @@ def write_manager_entry():
             f"Exec={_desktop_quote(_launcher_path())} gui\n"
             f"Icon={ICON}\n"
             "Terminal=false\n"
-            "Categories=Utility;Development;\n"
+            "Categories=Utility;\n"
             "Keywords=Claude;Account;Profile;\n"
             f"{KEY_MANAGER}=true\n"
         )
@@ -552,8 +560,11 @@ def cmd_setup(args):
             print(f"  [!]  {n}: {e}")
     profiles = load_profiles()
     for name in profiles:
-        if not shortcuts_for(name):
+        existing = shortcuts_for(name)
+        if not existing:
             write_profile_entry(name)
+        for path in existing:  # regenerate, so fixes reach entries from older versions
+            write_profile_entry(name, path=path, display=read_desktop(path).get("Name"))
     write_manager_entry()
     refresh_menu()
     print(f"  [ok] App menu entries written to {pretty(APPS_DIR)}")
